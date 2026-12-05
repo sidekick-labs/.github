@@ -40,6 +40,7 @@ jobs:
       SENTRY_ORG: ${{ inputs.sentry_org }}
       SENTRY_PROJECT: ${{ inputs.sentry_project }}
       SENTRY_RELEASE: ${{ github.sha }}
+      SENTRY_CLI_NO_TELEMETRY: "1"
 
     steps:
       - name: Check Sentry configuration
@@ -71,15 +72,20 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ inputs.needs_github_packages && secrets.GITHUB_TOKEN || '' }}
 
-      - name: Install sentry-cli
+      # Sentry CLI 4 is published as `sentry` (`@sentry/cli@4` is a deprecated
+      # alias) and its command is `sentry`, not `sentry-cli`. Pinned exactly:
+      # the unpinned `@sentry/cli` picked up 4.0.0 on 2026-12-04 and broke this
+      # step with "sentry-cli: command not found". Dependabot does not see
+      # `npm install -g`, so bump this by hand.
+      - name: Install Sentry CLI
         if: env.SKIP_SENTRY != 'true' && inputs.has_frontend
-        run: npm install -g @sentry/cli
+        run: npm install -g sentry@4.2.0
 
       - name: Create Sentry release and associate commits
         if: env.SKIP_SENTRY != 'true' && inputs.has_frontend
         run: |
-          sentry-cli releases new "$SENTRY_RELEASE"
-          sentry-cli releases set-commits "$SENTRY_RELEASE" --auto
+          sentry release create "$SENTRY_RELEASE" --project "$SENTRY_PROJECT"
+          sentry release set-commits "$SENTRY_RELEASE" --auto
 
       - name: Build frontend assets with source map upload
         if: env.SKIP_SENTRY != 'true' && inputs.has_frontend
@@ -89,7 +95,7 @@ jobs:
 
       - name: Finalize Sentry release (frontend)
         if: env.SKIP_SENTRY != 'true' && inputs.has_frontend
-        run: sentry-cli releases finalize "$SENTRY_RELEASE"
+        run: sentry release finalize "$SENTRY_RELEASE"
 
       # --- Backend-only path: simple release via action ---
 

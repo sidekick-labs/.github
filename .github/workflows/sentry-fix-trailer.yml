@@ -229,7 +229,7 @@ jobs:
               '',
               '**If this PR only references them** — an incident write-up, an analysis, a partial fix — ignore this. The check is advisory and never blocks; it cannot tell discussing an issue from fixing one.',
               '',
-              'If the work is already merged elsewhere, resolve at the source instead: `sentry-cli issues resolve -p <project> --id <numeric-id>`.',
+              'If the work is already merged elsewhere, resolve at the source instead: `sentry issue resolve <SHORT-ID>` (Sentry CLI 4; e.g. `SIDEKICK-WEB-1Z`).',
             ].join('\n');
 
             if (existing) {
