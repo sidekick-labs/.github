@@ -49,7 +49,7 @@ on:
         description: 'Node version (rails, node-lib, node-app stacks).'
         required: false
         type: string
-        default: 'lts/*'
+        default: '24'
       jdk-version:
         description: 'JDK version (kmp stack).'
         required: false

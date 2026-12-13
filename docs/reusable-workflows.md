@@ -68,7 +68,7 @@ A run does the following:
 | `stack` | string | yes | — | One of `rails`, `ruby-gem`, `node-lib`, `node-app`, `kmp`. |
 | `ruby-version-file` | string | no | `.ruby-version` | Used for the `rails` and `ruby-gem` stacks unless `ruby-version` is set. |
 | `ruby-version` | string | no | `""` | Explicit Ruby version override. Wins over `ruby-version-file` when non-empty. |
-| `node-version` | string | no | `lts/*` | Used for the `rails`, `node-lib`, `node-app` stacks. |
+| `node-version` | string | no | `24` | Used for the `rails`, `node-lib`, `node-app` stacks. |
 | `jdk-version` | string | no | `17` | Used for the `kmp` stack. |
 | `bundle-update-strategy` | string | no | `lock-update` | `lock-update`, `conservative`, or `none`. Controls how the prompt asks Claude to update Bundler. |
 | `run-bundler-audit` | boolean | no | `true` | Add a `bundler-audit check --update` step to the prompt (Ruby stacks). |
@@ -211,7 +211,7 @@ jobs:
     uses: sidekick-labs/.github/.github/workflows/reusable-weekly-maintenance.yml@v1
     with:
       stack: node-lib
-      node-version: '20'
+      node-version: '24'
       lint-commands: |
         npm run lint
         npm run check

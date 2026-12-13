@@ -17,7 +17,7 @@ on:
       node_version:
         required: false
         type: string
-        default: "20"
+        default: "24"
       needs_github_packages:
         description: "Set to true if npm ci needs GitHub Packages registry auth"
         required: false
