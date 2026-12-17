@@ -101,7 +101,7 @@ jobs:
 
       - name: Create Sentry release (backend)
         if: env.SKIP_SENTRY != 'true' && !inputs.has_frontend
-        uses: getsentry/action-release@2e505a70ff06dac263413242aa3617fec90134e5 # v3.9.1
+        uses: getsentry/action-release@83a53cd388fe80bdcb17f99958e3639774b6df01 # v3.9.2
         # No `environment:`, so no deploy is recorded. This runs on push to
         # main, which reaches staging at most; a production deploy is recorded
         # only by the prod deploy workflow (reusable-deploy-production
