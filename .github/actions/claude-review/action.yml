@@ -622,6 +622,11 @@ runs:
       run: |
         echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
+    - name: Set up verified Claude Code
+      id: claude_cli
+      if: steps.reviewable.outputs.skip != 'true' && steps.token-check.outputs.skip != 'true' && github.event.pull_request.user.login != 'dependabot[bot]' && steps.mechanical.outputs.skip != 'true' && steps.ack.outputs.acknowledged != 'true'
+      uses: sidekick-labs/.github/.github/actions/setup-claude-code@eb05588cf3cb18e774078f8cec4bf0dab6d12f32
+
     - name: Run Claude Code Review
       id: review
       if: steps.reviewable.outputs.skip != 'true' && steps.token-check.outputs.skip != 'true' && github.event.pull_request.user.login != 'dependabot[bot]' && steps.mechanical.outputs.skip != 'true' && steps.ack.outputs.acknowledged != 'true'
@@ -632,8 +637,9 @@ runs:
       # The step's own conclusion stays honest in the UI; the verify step
       # decides the JOB conclusion.
       continue-on-error: true
-      uses: anthropics/claude-code-action@c84e279f859e2591391e95bd309286eb111c345f # v1.0.284 (bundled CLI 2.1.329 and Agent SDK 0.3.329). Dependabot does NOT scan composites — keep in step with the pin the workflows use.
+      uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
       with:
+        path_to_claude_code_executable: ${{ steps.claude_cli.outputs.path }}
         claude_code_oauth_token: ${{ inputs.claude_code_oauth_token }}
         track_progress: true
         allowed_bots: ${{ inputs.allowed_bots }}
@@ -724,8 +730,9 @@ runs:
       id: review_retry
       if: steps.review.outcome == 'failure'
       continue-on-error: true
-      uses: anthropics/claude-code-action@c84e279f859e2591391e95bd309286eb111c345f # v1.0.284 (bundled CLI 2.1.329 and Agent SDK 0.3.329). Dependabot does NOT scan composites — keep in step with the pin the workflows use.
+      uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
       with:
+        path_to_claude_code_executable: ${{ steps.claude_cli.outputs.path }}
         claude_code_oauth_token: ${{ inputs.claude_code_oauth_token }}
         track_progress: true
         allowed_bots: ${{ inputs.allowed_bots }}
