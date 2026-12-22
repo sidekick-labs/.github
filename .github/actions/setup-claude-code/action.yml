@@ -1,0 +1,34 @@
+name: Set up Claude Code
+description: Provide a verified Claude Code 2.1.354 executable for Linux runners.
+outputs:
+  path:
+    description: Absolute path for the Claude Code Action path_to_claude_code_executable input.
+    value: ${{ steps.install.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Keep the version and both release-manifest checksums together.
+        version=2.1.354
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64)
+            arch=x64
+            digest=90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5 ;;
+          Linux/ARM64)
+            arch=arm64
+            digest=55193c39ec51dd1c4629b69717761f1ce4ff2fa1f119f8d9d99e5a23c27546ef ;;
+          *) echo "::error::Unsupported Claude runner platform"; exit 1 ;;
+        esac
+        dir=$(mktemp -d "${RUNNER_TEMP:?}/claude-code.XXXXXXXX")
+        cd "$dir"
+        curl --disable --fail --silent --show-error --location --retry 2 \
+          --proto '=https' --proto-redir '=https' --max-time 180 \
+          "https://downloads.claude.ai/claude-code-releases/$version/linux-$arch/claude" \
+          --output claude
+        printf '%s  claude\n' "$digest" | sha256sum --check -
+        chmod 700 claude
+        [[ $(./claude --version) == "$version (Claude Code)" ]]
+        printf 'path=%s/claude\n' "$dir" >> "$GITHUB_OUTPUT"
