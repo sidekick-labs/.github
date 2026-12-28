@@ -795,6 +795,36 @@ def main():
           "skip a gate on missing information)",
           skip == "false", f"rc={rc} skip={skip!r}")
 
+    # LONG FILE LISTS. A producer piped into `grep -q` under pipefail takes
+    # SIGPIPE when grep exits on an early match and the list outgrows the pipe
+    # buffer, so a match reads as no match. The file that must force a review goes
+    # FIRST, and each case repeats because the old failure depended on timing.
+    def long_list(directory, suffix):
+        return "\n".join(f"{directory}/{i:03d}-{'x' * 300}{suffix}"
+                         for i in range(300))
+
+    docs = long_list("docs", ".md")
+    tools = long_list("tools", ".mjs")
+    rv_long = reviewable_script(src)
+    for label, files, opt_in in (
+            ("a .github/ file", ".github/workflows/x.yml\n" + docs, None),
+            ("a source file", "app/x.rb\n" + docs, None),
+            ("an opt-in path", "decisions/x.md\n" + docs, "^decisions/")):
+        got = [run_reviewable(rv_long, files, opt_in_content=opt_in)[1]
+               for _ in range(5)]
+        check(f"long list: reviewability sees {label} -> skip=false, 5 of 5",
+              got == ["false"] * 5, f"skip={got}")
+    for label, ref, files in (
+            ("a .github/ file on a beat branch", "weekly/2026-W31",
+             ".github/workflows/x.yml\n" + docs),
+            ("a non-tools file on a sync/ branch", "sync/shared-tools",
+             "teams.yaml\n" + tools),
+            ("a source file on a chore/ branch", "chore/pin", "app/x.rb\n" + docs)):
+        got = [run_mechanical(mech, "sidekick-labs-bot[bot]", ref, files)[1]
+               for _ in range(5)]
+        check(f"long list: classifier sees {label} -> skip=false, 5 of 5",
+              got == ["false"] * 5, f"skip={got}")
+
     # Structural: the review attempts must actually consult the classifier.
     # Without this, deleting the `steps.mechanical...` condition would silently
     # restore full spend, or worse, a future edit could gate the wrong way.
