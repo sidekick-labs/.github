@@ -43,10 +43,13 @@ Run: `python3 tests/review-gate-exit-codes.py` (exits non-zero on failure).
 import json
 import base64
 import os
+import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The orchestration moved out of the workflow and into a composite action, because
@@ -223,6 +226,121 @@ esac
                 sleeps.extend(fh.read().split())
         with open(summary) as fh:
             return proc.returncode, skip, fh.read()
+
+
+# The caller-pattern matching block as it stood at commit 6579acf, verbatim. The
+# current step must review every input that this block reviews.
+BASELINE_OPT_IN_SHELL = r'''if opt_in=$(gh api "repos/${REPO}/contents/.github/claude-review-paths?ref=${BASE_REF}" \
+    -H "Accept: application/vnd.github.raw" 2>/dev/null); then
+  # `grep -v` exits 1 when every line matches the exclusion (all comments / blank).
+  # `|| true` prevents that from tripping `pipefail` and leaving opt_in_patterns empty.
+  opt_in_patterns=$(printf '%s\n' "$opt_in" \
+    | grep -v '^\s*#' | grep -v '^\s*$' \
+    | tr '\n' '|' | sed 's/|$//' || true)
+  if [ -n "$opt_in_patterns" ] && grep -qE "$opt_in_patterns" <<< "$files"; then
+    review_it "matches caller-defined reviewable path (.github/claude-review-paths on ${BASE_REF})"
+  fi
+fi
+'''
+
+# One shell runs every case; each version runs in its own subshell.
+DIFFERENTIAL_DRIVER = r'''
+gh() {
+  case "$*" in
+    "pr diff"*) cat "$dir/files" ;;
+    *--jq*) cat "$dir/meta" ;;
+    *) cat "$dir/raw" ;;
+  esac
+}
+timeout() { while [ "$1" != gh ]; do shift; done; "$@"; }
+for dir in "$CASES"/*; do
+  (
+    set -uo pipefail
+    set -e
+    files=$(cat "$dir/files")
+    review_it() { : > "$dir/baseline-reviewed"; exit 0; }
+    . "$BASELINE"
+  ) > /dev/null 2>&1
+  (
+    set -e
+    GITHUB_OUTPUT="$dir/out"
+    . "$CURRENT"
+  ) > /dev/null 2>&1
+done
+exit 0
+'''
+
+
+def run_differential(script, cases):
+    """`cases` is a list of (pattern_file_text, changed_files_text). Returns a
+    list of (baseline_reviewed, current_skipped) pairs in the same order."""
+    with tempfile.TemporaryDirectory() as d:
+        root = os.path.join(d, "cases")
+        os.makedirs(root)
+        paths = {"driver": DIFFERENTIAL_DRIVER, "baseline": BASELINE_OPT_IN_SHELL,
+                 "current": script}
+        for name, text in paths.items():
+            with open(os.path.join(d, name), "w") as fh:
+                fh.write(text)
+        for i, (patterns, files) in enumerate(cases):
+            case = os.path.join(root, f"{i:05d}")
+            os.makedirs(case)
+            raw = patterns.encode()
+            for name, data in (
+                    ("files", files.encode()), ("raw", raw),
+                    ("meta", b"file\nbase64\n" + base64.encodebytes(raw))):
+                with open(os.path.join(case, name), "wb") as fh:
+                    fh.write(data)
+        env = dict(os.environ)
+        env.update({
+            "CASES": root, "BASELINE": os.path.join(d, "baseline"),
+            "CURRENT": os.path.join(d, "current"), "REPO": "sidekick-labs/example",
+            "PR": "1", "GH_TOKEN": "stub", "BASE_REF": "main", "RUNNER_TEMP": d,
+            "GITHUB_STEP_SUMMARY": os.devnull,
+        })
+        subprocess.run(["bash", os.path.join(d, "driver")], env=env, cwd=d,
+                       check=True, capture_output=True, stdin=subprocess.DEVNULL)
+        results = []
+        for i in range(len(cases)):
+            case = os.path.join(root, f"{i:05d}")
+            out = os.path.join(case, "out")
+            skipped = False
+            if os.path.exists(out):
+                with open(out) as fh:
+                    skipped = "skip=true" in fh.read()
+            results.append((os.path.exists(os.path.join(case, "baseline-reviewed")),
+                            skipped))
+        return results
+
+
+DIFFERENTIAL_SEED = 20261228
+DIFFERENTIAL_CASES = 4000
+
+
+def differential_corpus(seed=DIFFERENTIAL_SEED, count=DIFFERENTIAL_CASES):
+    rng = random.Random(seed)
+    atoms = ["README", "docs/", "xy", "zz", "guide", r"\.md", ".", "x", "y",
+             "^", "$", "*", "?", "+", "|", "(", ")", "()", "(d)", "(x*)",
+             r"\1", r"\2", "[", "]", "[a-z]", "#", " ", "\t", "-", "-e", "-v",
+             "--", "\\", "\ufeff", "\r", "y" * 300]
+    names = ["README.md", "docs/xy.md", "docs/guide.md", "Gemfile.lock",
+             "docs/#.md", "docs/y.md"]
+
+    def line():
+        start = rng.choice(["", "", "", "", "#", " ", "-", " -", "\t-", "\ufeff",
+                            "\ufeff#", "^"])
+        body = "".join(rng.choice(atoms) for _ in range(rng.randint(0, 4)))
+        end = rng.choice(["", "", "", "|", "\r", "\r#", "$"])
+        return start + body + end
+
+    cases = []
+    for _ in range(count):
+        lines = [line() for _ in range(rng.randint(1, 4))]
+        content = rng.choice(["\n", "\n", "\n", "\r\n", "\r"]).join(lines)
+        content += rng.choice(["", "\n"])
+        files = "\n".join(rng.sample(names, rng.randint(1, 3)))
+        cases.append((content, files))
+    return cases
 
 
 def derive_script(src):
@@ -1313,6 +1431,8 @@ def main():
             ("leading dash", "-x\n"),
             ("leading dash on a later line", "^other/\n-e\n"),
             ("leading double dash", "--help\n"),
+            ("dash after leading blanks", "  -x\n"),
+            ("dash after a leading tab", "\t-v\n"),
             ("leading dash behind a byte-order mark", "\ufeff-v\n"),
             ("leading dash after a carriage return", "^other/\r-v\r")):
         rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
@@ -1399,6 +1519,37 @@ def main():
     check("opt-in retry: attempts that time out -> retried, then skip=false",
           rc == 0 and skip == "false" and sleeps == ["1", "3"],
           f"rc={rc} skip={skip!r} sleeps={sleeps}")
+
+    # Differential: whatever the previous version reviewed is still reviewed.
+    named = (
+        ("first pattern behind a byte-order mark", "\ufeff#|README\n", "README.md"),
+        ("carriage return inside a pattern", "^other/\r#|README\n", "README.md"),
+        ("back-reference numbered across lines",
+         "(zz)\n()(d)ocs/x\\2y\n", "docs/xy.md"),
+    )
+    got = run_differential(rv, [(p, f) for _, p, f in named])
+    for (label, _, _), (before, skipped) in zip(named, got):
+        check(f"differential: {label} -> reviewed before and still reviewed",
+              before and not skipped, f"baseline={before} skipped={skipped}")
+    corpus = differential_corpus()
+    got = run_differential(rv, corpus)
+    lost = [corpus[i] for i, (before, skipped) in enumerate(got) if before and skipped]
+    check(f"differential: {len(corpus)} cases, seed {DIFFERENTIAL_SEED}: no input "
+          "reviewed before is skipped now", not lost,
+          f"{len(lost)} lost, first {lost[:1]!r}")
+    seen = sum(before for before, _ in got), sum(skipped for _, skipped in got)
+    check("differential: the corpus exercises both outcomes",
+          min(seen) >= 200, f"baseline reviews={seen[0]} current skips={seen[1]}")
+
+    # A fetch that ignores the first signal is still killed within the bound.
+    nap = shutil.which("sleep")
+    started = time.monotonic()
+    rc, skip, _ = run_reviewable(
+        rv, "README.md", opt_in_reply=f"trap '' TERM; exec '{nap}' 60")
+    took = time.monotonic() - started
+    check("opt-in retry: a fetch ignoring TERM is killed -> skip=false in bounded time",
+          rc == 0 and skip == "false" and took < 25,
+          f"rc={rc} skip={skip!r} took={took:.1f}s")
 
     RV_COND = "steps.reviewable.outputs.skip != 'true'"
     rv_blk = strip_comments(step_block(src, REVIEWABLE_STEP))
