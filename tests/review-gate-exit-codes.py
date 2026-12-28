@@ -153,12 +153,13 @@ def reviewable_script(src):
 
 
 def run_reviewable(script, files, opt_in_content=None, base_ref="main",
-                   opt_in_reply=None):
+                   opt_in_reply=None, sleeps=None):
     """Execute the reviewability classifier. `files` is the stubbed
     `gh pr diff --name-only` output; None simulates an unreadable diff.
     `opt_in_content` is the content of .github/claude-review-paths from the
     base branch; None simulates the file being absent (a clean 404).
     `opt_in_reply` replaces the whole stubbed gh call with a shell snippet.
+    `sleep` is stubbed out; a list passed as `sleeps` receives each delay.
     Returns (exit_code, skip_value, step_summary)."""
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "gh_output")
@@ -194,6 +195,11 @@ case "$1" in
 esac
 """)
         os.chmod(gh, 0o755)
+        sleep_log = os.path.join(d, "sleeps")
+        sleep = os.path.join(bindir, "sleep")
+        with open(sleep, "w") as fh:
+            fh.write(f"#!/bin/sh\necho \"$1\" >> '{sleep_log}'\n")
+        os.chmod(sleep, 0o755)
         env = dict(os.environ)
         env.update({
             "PATH": bindir + os.pathsep + env["PATH"],
@@ -212,6 +218,9 @@ esac
             for line in fh:
                 if line.startswith("skip="):
                     skip = line.strip().split("=", 1)[1]
+        if sleeps is not None and os.path.exists(sleep_log):
+            with open(sleep_log) as fh:
+                sleeps.extend(fh.read().split())
         with open(summary) as fh:
             return proc.returncode, skip, fh.read()
 
@@ -1294,20 +1303,47 @@ def main():
 
     # --- structural: the classifier is wired in front of everything ---------
     print("reviewability structural guards:")
-    # A pattern that cannot be evaluated must review, never read as "no match".
+    # Invalid or unusual patterns force a review.
     for label, content in (
             ("unclosed group", "(\n"),
             ("unclosed bracket", "[a-\n"),
-            ("trailing backslash before another line", "decisions\\\n^other/\n"),
-            ("bad line after a non-matching one", "^other/\n(\n"),
-            ("bad line with no final newline", "^other/\n[")):
+            ("trailing backslash", "decisions\\\n^other/\n"),
+            ("invalid second line", "^other/\n(\n"),
+            ("invalid line with no final newline", "^other/\n["),
+            ("leading dash", "-x\n"),
+            ("leading dash on a later line", "^other/\n-e\n"),
+            ("leading double dash", "--help\n"),
+            ("leading dash behind a byte-order mark", "\ufeff-v\n"),
+            ("leading dash after a carriage return", "^other/\r-v\r")):
         rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
         check(f"opt-in: {label} -> skip=false (fail-closed)",
               rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
     rc, skip, _ = run_reviewable(rv, "README.md",
-                                 opt_in_content="  # note\n\n^other/\n-x\n")
-    check("opt-in: valid non-matching patterns, one starting with '-' -> skip=true",
+                                 opt_in_content="  # note\n\n^other/\n")
+    check("opt-in: valid non-matching patterns -> skip=true",
           rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+
+    # Editor artifacts must not change what a pattern matches.
+    for label, content in (
+            ("Windows line endings", "# c\r\n\r\n^README\\.md$\r\n"),
+            ("carriage returns only", "^other/\r^README\\.md$\r"),
+            ("byte-order mark", "\ufeff^README\\.md$\n"),
+            ("byte-order mark and Windows line endings", "\ufeff^README\\.md$\r\n")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in: {label} still matches -> skip=false",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
+    for label, content in (
+            ("comments only with Windows line endings", "# c\r\n\r\n"),
+            ("non-matching with a byte-order mark", "\ufeff# c\r\n^other/\r\n")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in: {label} -> skip=true",
+              rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+    for label, encoded in (("little-endian", "//5eAA=="), ("big-endian", "/v8AXg==")):
+        rc, skip, _ = run_reviewable(
+            rv, "README.md",
+            opt_in_reply=f"printf 'file\\nbase64\\n{encoded}\\n'")
+        check(f"opt-in: UTF-16 {label} file -> skip=false (fail-closed)",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
 
     # A pattern file that cannot be read must review; only a clean 404 skips.
     def fail(message):
@@ -1332,6 +1368,37 @@ def main():
         rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
         check(f"opt-in fetch: {label} -> skip=true (unchanged)",
               rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+
+    # Retries: transient failures only, three attempts, then review.
+    empty_ok = "printf 'file\\nbase64\\n\\n'; exit 0"
+    for label, failure, recovers_on, want_calls, want_skip in (
+            ("server error then success", "gh: HTTP 502", 3, 3, "true"),
+            ("too many requests then success", "gh: x (HTTP 429)", 2, 2, "true"),
+            ("network error then success",
+             "error connecting to api.github.com", 2, 2, "true"),
+            ("persistent server error", "gh: Server Error (HTTP 503)", 9, 3, "false"),
+            ("clean not-found", "gh: Not Found (HTTP 404)", 9, 1, "true"),
+            ("forbidden", "gh: Forbidden (HTTP 403)", 9, 1, "false")):
+        with tempfile.TemporaryDirectory() as d:
+            calls = os.path.join(d, "calls")
+            sleeps = []
+            rc, skip, _ = run_reviewable(
+                rv, "README.md", sleeps=sleeps,
+                opt_in_reply=(f"echo x >> '{calls}'; "
+                              f"[ $(wc -l < '{calls}') -ge {recovers_on} ] && {{ {empty_ok}; }}; "
+                              f"echo '{failure}' >&2; exit 1"))
+            with open(calls) as fh:
+                made = len(fh.readlines())
+        check(f"opt-in retry: {label} -> {want_calls} call(s), skip={want_skip}",
+              rc == 0 and skip == want_skip and made == want_calls
+              and sleeps == ["1", "3"][:want_calls - 1],
+              f"rc={rc} skip={skip!r} calls={made} sleeps={sleeps}")
+    sleeps = []
+    rc, skip, _ = run_reviewable(rv, "README.md", sleeps=sleeps,
+                                 opt_in_reply="exit 124")
+    check("opt-in retry: attempts that time out -> retried, then skip=false",
+          rc == 0 and skip == "false" and sleeps == ["1", "3"],
+          f"rc={rc} skip={skip!r} sleeps={sleeps}")
 
     RV_COND = "steps.reviewable.outputs.skip != 'true'"
     rv_blk = strip_comments(step_block(src, REVIEWABLE_STEP))
