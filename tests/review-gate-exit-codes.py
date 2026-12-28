@@ -41,6 +41,7 @@ the version on `main`, not by its own. Do not weaken these checks.
 Run: `python3 tests/review-gate-exit-codes.py` (exits non-zero on failure).
 """
 import json
+import base64
 import os
 import re
 import subprocess
@@ -151,11 +152,13 @@ def reviewable_script(src):
     return step_script(src, REVIEWABLE_STEP)
 
 
-def run_reviewable(script, files, opt_in_content=None, base_ref="main"):
+def run_reviewable(script, files, opt_in_content=None, base_ref="main",
+                   opt_in_reply=None):
     """Execute the reviewability classifier. `files` is the stubbed
     `gh pr diff --name-only` output; None simulates an unreadable diff.
     `opt_in_content` is the content of .github/claude-review-paths from the
-    base branch; None simulates the file being absent (gh api exits 1).
+    base branch; None simulates the file being absent (a clean 404).
+    `opt_in_reply` replaces the whole stubbed gh call with a shell snippet.
     Returns (exit_code, skip_value, step_summary)."""
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "gh_output")
@@ -171,12 +174,15 @@ def run_reviewable(script, files, opt_in_content=None, base_ref="main"):
             with open(files_path, "w") as f:
                 f.write(files)
         if opt_in_content is not None:
+            encoded = base64.encodebytes(opt_in_content.encode()).decode()
             with open(opt_in_path, "w") as f:
-                f.write(opt_in_content)
+                f.write("file\nbase64\n" + encoded)
         gh = os.path.join(bindir, "gh")
         with open(gh, "w") as fh:
             pr_cmd = "exit 1" if files is None else f"cat {files_path}"
-            opt_cmd = "exit 1" if opt_in_content is None else f"cat {opt_in_path}"
+            opt_cmd = opt_in_reply or (
+                "echo 'gh: Not Found (HTTP 404)' >&2; exit 1"
+                if opt_in_content is None else f"cat {opt_in_path}")
             fh.write(f"""#!/bin/sh
 case "$1" in
   api)
@@ -197,6 +203,7 @@ esac
             "PR": "1",
             "GH_TOKEN": "stub",
             "BASE_REF": base_ref,
+            "RUNNER_TEMP": d,
         })
         proc = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=env,
                               capture_output=True, text=True)
@@ -346,9 +353,11 @@ def derive_end_to_end(src, comments, **kw):
     return g[0], d, g
 
 
-def run_mechanical(script, author, ref, files):
+def run_mechanical(script, author, ref, files, comments="", posted=None):
     """Execute the classifier. `files` is the stubbed `gh pr diff --name-only`
     output; pass None to simulate an unreadable diff (gh exiting non-zero).
+    `comments` is the existing comment bodies; a list passed as `posted`
+    receives one item per new comment.
     Returns (exit_code, skip_value)."""
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "gh_output")
@@ -358,17 +367,27 @@ def run_mechanical(script, author, ref, files):
         bindir = os.path.join(d, "bin")
         os.makedirs(bindir)
         gh = os.path.join(bindir, "gh")
+        # `exec cat` so a reader that stops early is seen as a gh failure.
+        existing = os.path.join(d, "stub-comments")
+        with open(existing, "w") as fh:
+            fh.write(comments + "\n")
+        new_comment = os.path.join(d, "new-comment")
         with open(gh, "w") as fh:
             if files is None:
                 fh.write("#!/bin/sh\nexit 1\n")
             else:
-                fh.write("#!/bin/sh\ncat <<'EOF'\n" + files + "\nEOF\n")
+                fh.write('#!/bin/sh\ncase "$*" in\n'
+                         f"*/issues/1/comments*) exec cat '{existing}' ;;\n"
+                         f"\"pr comment\"*) : > '{new_comment}'; exit 0 ;;\n"
+                         "esac\ncat <<'EOF'\n" + files + "\nEOF\n")
         os.chmod(gh, 0o755)
         env = dict(os.environ)
         env.update({
             "PATH": bindir + os.pathsep + env["PATH"],
             "GITHUB_OUTPUT": out,
             "GITHUB_STEP_SUMMARY": summary,
+            "RUNNER_TEMP": d,
+            "HEAD_SHA": "abc123",
             "PR_AUTHOR": author,
             "HEAD_REF": ref,
             "REPO": "sidekick-labs/example",
@@ -383,6 +402,8 @@ def run_mechanical(script, author, ref, files):
                     skip = line.strip().split("=", 1)[1]
         with open(summary) as fh:
             summary_text = fh.read()
+        if posted is not None and os.path.exists(new_comment):
+            posted.append(True)
         return proc.returncode, skip, summary_text
 
 
@@ -825,6 +846,22 @@ def main():
         check(f"long list: classifier sees {label} -> skip=false, 5 of 5",
               got == ["false"] * 5, f"skip={got}")
 
+    # The posted-notice lookup must still find its marker in a long comment list.
+    marker_line = "<!-- claude-review-skipped: mechanical sha=abc123 -->"
+    filler = "\n".join("y" * 300 for _ in range(4000))
+    for label, comments, want in (
+            ("marker first in a long list -> not posted again",
+             marker_line + "\n" + filler, 0),
+            ("long list without the marker -> posted once", filler, 1)):
+        counts = []
+        for _ in range(5):
+            posted = []
+            run_mechanical(mech, "sidekick-labs-bot[bot]", "weekly/2026-W31",
+                           "reports/out.md", comments=comments, posted=posted)
+            counts.append(len(posted))
+        check(f"skip notice: {label}, 5 of 5", counts == [want] * 5,
+              f"posted={counts}")
+
     # Structural: the review attempts must actually consult the classifier.
     # Without this, deleting the `steps.mechanical...` condition would silently
     # restore full spend, or worse, a future edit could gate the wrong way.
@@ -1257,6 +1294,45 @@ def main():
 
     # --- structural: the classifier is wired in front of everything ---------
     print("reviewability structural guards:")
+    # A pattern that cannot be evaluated must review, never read as "no match".
+    for label, content in (
+            ("unclosed group", "(\n"),
+            ("unclosed bracket", "[a-\n"),
+            ("trailing backslash before another line", "decisions\\\n^other/\n"),
+            ("bad line after a non-matching one", "^other/\n(\n"),
+            ("bad line with no final newline", "^other/\n[")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in: {label} -> skip=false (fail-closed)",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
+    rc, skip, _ = run_reviewable(rv, "README.md",
+                                 opt_in_content="  # note\n\n^other/\n-x\n")
+    check("opt-in: valid non-matching patterns, one starting with '-' -> skip=true",
+          rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+
+    # A pattern file that cannot be read must review; only a clean 404 skips.
+    def fail(message):
+        return f"echo '{message}' >&2; exit 1"
+
+    for label, reply in (
+            ("network error", fail("error connecting to api.github.com")),
+            ("server error", fail("gh: Server Error (HTTP 502)")),
+            ("rate limit", fail("gh: API rate limit exceeded (HTTP 403)")),
+            ("oversized refusal", fail("gh: This API returns blobs up to 100 MB (HTTP 403)")),
+            ("unknown ref", fail("gh: No commit found for the ref x (HTTP 404)")),
+            ("silent failure", "exit 1"),
+            ("directory", fail("expected an object but got: array")),
+            ("symlink", "printf 'symlink\\nnull\\nnull\\n'"),
+            ("content withheld for size", "printf 'file\\nnone\\n\\n'"),
+            ("undecodable content", "printf 'file\\nbase64\\n!!!\\n'"),
+            ("empty reply", "exit 0")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_reply=reply)
+        check(f"opt-in fetch: {label} -> skip=false (fail-closed)",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
+    for label, content in (("clean not-found", None), ("empty file", "")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in fetch: {label} -> skip=true (unchanged)",
+              rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+
     RV_COND = "steps.reviewable.outputs.skip != 'true'"
     rv_blk = strip_comments(step_block(src, REVIEWABLE_STEP))
     check("the reviewability classifier has NO job/step `if:` of its own (it must "
