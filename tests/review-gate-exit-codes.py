@@ -41,11 +41,15 @@ the version on `main`, not by its own. Do not weaken these checks.
 Run: `python3 tests/review-gate-exit-codes.py` (exits non-zero on failure).
 """
 import json
+import base64
 import os
+import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The orchestration moved out of the workflow and into a composite action, because
@@ -151,11 +155,14 @@ def reviewable_script(src):
     return step_script(src, REVIEWABLE_STEP)
 
 
-def run_reviewable(script, files, opt_in_content=None, base_ref="main"):
+def run_reviewable(script, files, opt_in_content=None, base_ref="main",
+                   opt_in_reply=None, sleeps=None):
     """Execute the reviewability classifier. `files` is the stubbed
     `gh pr diff --name-only` output; None simulates an unreadable diff.
     `opt_in_content` is the content of .github/claude-review-paths from the
-    base branch; None simulates the file being absent (gh api exits 1).
+    base branch; None simulates the file being absent (a clean 404).
+    `opt_in_reply` replaces the whole stubbed gh call with a shell snippet.
+    `sleep` is stubbed out; a list passed as `sleeps` receives each delay.
     Returns (exit_code, skip_value, step_summary)."""
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "gh_output")
@@ -171,12 +178,15 @@ def run_reviewable(script, files, opt_in_content=None, base_ref="main"):
             with open(files_path, "w") as f:
                 f.write(files)
         if opt_in_content is not None:
+            encoded = base64.encodebytes(opt_in_content.encode()).decode()
             with open(opt_in_path, "w") as f:
-                f.write(opt_in_content)
+                f.write("file\nbase64\n" + encoded)
         gh = os.path.join(bindir, "gh")
         with open(gh, "w") as fh:
             pr_cmd = "exit 1" if files is None else f"cat {files_path}"
-            opt_cmd = "exit 1" if opt_in_content is None else f"cat {opt_in_path}"
+            opt_cmd = opt_in_reply or (
+                "echo 'gh: Not Found (HTTP 404)' >&2; exit 1"
+                if opt_in_content is None else f"cat {opt_in_path}")
             fh.write(f"""#!/bin/sh
 case "$1" in
   api)
@@ -188,6 +198,11 @@ case "$1" in
 esac
 """)
         os.chmod(gh, 0o755)
+        sleep_log = os.path.join(d, "sleeps")
+        sleep = os.path.join(bindir, "sleep")
+        with open(sleep, "w") as fh:
+            fh.write(f"#!/bin/sh\necho \"$1\" >> '{sleep_log}'\n")
+        os.chmod(sleep, 0o755)
         env = dict(os.environ)
         env.update({
             "PATH": bindir + os.pathsep + env["PATH"],
@@ -197,6 +212,7 @@ esac
             "PR": "1",
             "GH_TOKEN": "stub",
             "BASE_REF": base_ref,
+            "RUNNER_TEMP": d,
         })
         proc = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=env,
                               capture_output=True, text=True)
@@ -205,8 +221,126 @@ esac
             for line in fh:
                 if line.startswith("skip="):
                     skip = line.strip().split("=", 1)[1]
+        if sleeps is not None and os.path.exists(sleep_log):
+            with open(sleep_log) as fh:
+                sleeps.extend(fh.read().split())
         with open(summary) as fh:
             return proc.returncode, skip, fh.read()
+
+
+# The caller-pattern matching block as it stood at commit 6579acf, verbatim. The
+# current step must review every input that this block reviews.
+BASELINE_OPT_IN_SHELL = r'''if opt_in=$(gh api "repos/${REPO}/contents/.github/claude-review-paths?ref=${BASE_REF}" \
+    -H "Accept: application/vnd.github.raw" 2>/dev/null); then
+  # `grep -v` exits 1 when every line matches the exclusion (all comments / blank).
+  # `|| true` prevents that from tripping `pipefail` and leaving opt_in_patterns empty.
+  opt_in_patterns=$(printf '%s\n' "$opt_in" \
+    | grep -v '^\s*#' | grep -v '^\s*$' \
+    | tr '\n' '|' | sed 's/|$//' || true)
+  if [ -n "$opt_in_patterns" ] && grep -qE "$opt_in_patterns" <<< "$files"; then
+    review_it "matches caller-defined reviewable path (.github/claude-review-paths on ${BASE_REF})"
+  fi
+fi
+'''
+
+# One shell runs every case; each version runs in its own subshell.
+DIFFERENTIAL_DRIVER = r'''
+gh() {
+  case "$*" in
+    "pr diff"*) cat "$dir/files" ;;
+    *--jq*) cat "$dir/meta" ;;
+    *) cat "$dir/raw" ;;
+  esac
+}
+timeout() { while [ "$1" != gh ]; do shift; done; "$@"; }
+for dir in "$CASES"/*; do
+  (
+    set -uo pipefail
+    set -e
+    files=$(cat "$dir/files")
+    review_it() { : > "$dir/baseline-reviewed"; exit 0; }
+    . "$BASELINE"
+  ) > /dev/null 2>&1
+  (
+    set -e
+    GITHUB_OUTPUT="$dir/out"
+    . "$CURRENT"
+  ) > /dev/null 2>&1
+done
+exit 0
+'''
+
+
+def run_differential(script, cases):
+    """`cases` is a list of (pattern_file_text, changed_files_text). Returns a
+    list of (baseline_reviewed, current_skipped) pairs in the same order."""
+    with tempfile.TemporaryDirectory() as d:
+        root = os.path.join(d, "cases")
+        os.makedirs(root)
+        paths = {"driver": DIFFERENTIAL_DRIVER, "baseline": BASELINE_OPT_IN_SHELL,
+                 "current": script}
+        for name, text in paths.items():
+            with open(os.path.join(d, name), "w") as fh:
+                fh.write(text)
+        for i, (patterns, files) in enumerate(cases):
+            case = os.path.join(root, f"{i:05d}")
+            os.makedirs(case)
+            raw = patterns.encode()
+            for name, data in (
+                    ("files", files.encode()), ("raw", raw),
+                    ("meta", b"file\nbase64\n" + base64.encodebytes(raw))):
+                with open(os.path.join(case, name), "wb") as fh:
+                    fh.write(data)
+        env = dict(os.environ)
+        env.update({
+            "CASES": root, "BASELINE": os.path.join(d, "baseline"),
+            "CURRENT": os.path.join(d, "current"), "REPO": "sidekick-labs/example",
+            "PR": "1", "GH_TOKEN": "stub", "BASE_REF": "main", "RUNNER_TEMP": d,
+            "GITHUB_STEP_SUMMARY": os.devnull,
+        })
+        subprocess.run(["bash", os.path.join(d, "driver")], env=env, cwd=d,
+                       check=True, capture_output=True, stdin=subprocess.DEVNULL)
+        results = []
+        for i in range(len(cases)):
+            case = os.path.join(root, f"{i:05d}")
+            out = os.path.join(case, "out")
+            skipped = False
+            if os.path.exists(out):
+                with open(out) as fh:
+                    skipped = "skip=true" in fh.read()
+            results.append((os.path.exists(os.path.join(case, "baseline-reviewed")),
+                            skipped))
+        return results
+
+
+DIFFERENTIAL_SEED = 20261228
+DIFFERENTIAL_CASES = 4000
+
+
+def differential_corpus(seed=DIFFERENTIAL_SEED, count=DIFFERENTIAL_CASES):
+    rng = random.Random(seed)
+    atoms = ["README", "docs/", "xy", "zz", "guide", r"\.md", ".", "x", "y",
+             "^", "$", "*", "?", "+", "|", "(", ")", "()", "(d)", "(x*)",
+             r"\1", r"\2", "[", "]", "[a-z]", "#", " ", "\t", "-", "-e", "-v",
+             "--", "\\", "\ufeff", "\r", "y" * 300]
+    names = ["README.md", "docs/xy.md", "docs/guide.md", "Gemfile.lock",
+             "docs/#.md", "docs/y.md"]
+
+    def line():
+        start = rng.choice(["", "", "", "", "#", " ", "-", " -", "\t-", "\ufeff",
+                            "\ufeff#", "^"])
+        body = "".join(rng.choice(atoms) for _ in range(rng.randint(0, 4)))
+        end = rng.choice(["", "", "", "|", "\r", "\r#", "$"])
+        return start + body + end
+
+    cases = []
+    for _ in range(count):
+        lines = [line() for _ in range(rng.randint(1, 4))]
+        content = rng.choice(["\n", "\n", "\n", "\r\n", "\r"]).join(lines)
+        content += rng.choice(["", "\n"])
+        files = "\n".join(rng.sample(names, rng.randint(1, 3)))
+        cases.append((content, files))
+    return cases
 
 
 def derive_script(src):
@@ -346,9 +480,11 @@ def derive_end_to_end(src, comments, **kw):
     return g[0], d, g
 
 
-def run_mechanical(script, author, ref, files):
+def run_mechanical(script, author, ref, files, comments="", posted=None):
     """Execute the classifier. `files` is the stubbed `gh pr diff --name-only`
     output; pass None to simulate an unreadable diff (gh exiting non-zero).
+    `comments` is the existing comment bodies; a list passed as `posted`
+    receives one item per new comment.
     Returns (exit_code, skip_value)."""
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "gh_output")
@@ -358,17 +494,27 @@ def run_mechanical(script, author, ref, files):
         bindir = os.path.join(d, "bin")
         os.makedirs(bindir)
         gh = os.path.join(bindir, "gh")
+        # `exec cat` so a reader that stops early is seen as a gh failure.
+        existing = os.path.join(d, "stub-comments")
+        with open(existing, "w") as fh:
+            fh.write(comments + "\n")
+        new_comment = os.path.join(d, "new-comment")
         with open(gh, "w") as fh:
             if files is None:
                 fh.write("#!/bin/sh\nexit 1\n")
             else:
-                fh.write("#!/bin/sh\ncat <<'EOF'\n" + files + "\nEOF\n")
+                fh.write('#!/bin/sh\ncase "$*" in\n'
+                         f"*/issues/1/comments*) exec cat '{existing}' ;;\n"
+                         f"\"pr comment\"*) : > '{new_comment}'; exit 0 ;;\n"
+                         "esac\ncat <<'EOF'\n" + files + "\nEOF\n")
         os.chmod(gh, 0o755)
         env = dict(os.environ)
         env.update({
             "PATH": bindir + os.pathsep + env["PATH"],
             "GITHUB_OUTPUT": out,
             "GITHUB_STEP_SUMMARY": summary,
+            "RUNNER_TEMP": d,
+            "HEAD_SHA": "abc123",
             "PR_AUTHOR": author,
             "HEAD_REF": ref,
             "REPO": "sidekick-labs/example",
@@ -383,6 +529,8 @@ def run_mechanical(script, author, ref, files):
                     skip = line.strip().split("=", 1)[1]
         with open(summary) as fh:
             summary_text = fh.read()
+        if posted is not None and os.path.exists(new_comment):
+            posted.append(True)
         return proc.returncode, skip, summary_text
 
 
@@ -825,6 +973,22 @@ def main():
         check(f"long list: classifier sees {label} -> skip=false, 5 of 5",
               got == ["false"] * 5, f"skip={got}")
 
+    # The posted-notice lookup must still find its marker in a long comment list.
+    marker_line = "<!-- claude-review-skipped: mechanical sha=abc123 -->"
+    filler = "\n".join("y" * 300 for _ in range(4000))
+    for label, comments, want in (
+            ("marker first in a long list -> not posted again",
+             marker_line + "\n" + filler, 0),
+            ("long list without the marker -> posted once", filler, 1)):
+        counts = []
+        for _ in range(5):
+            posted = []
+            run_mechanical(mech, "sidekick-labs-bot[bot]", "weekly/2026-W31",
+                           "reports/out.md", comments=comments, posted=posted)
+            counts.append(len(posted))
+        check(f"skip notice: {label}, 5 of 5", counts == [want] * 5,
+              f"posted={counts}")
+
     # Structural: the review attempts must actually consult the classifier.
     # Without this, deleting the `steps.mechanical...` condition would silently
     # restore full spend, or worse, a future edit could gate the wrong way.
@@ -1257,6 +1421,136 @@ def main():
 
     # --- structural: the classifier is wired in front of everything ---------
     print("reviewability structural guards:")
+    # Invalid or unusual patterns force a review.
+    for label, content in (
+            ("unclosed group", "(\n"),
+            ("unclosed bracket", "[a-\n"),
+            ("trailing backslash", "decisions\\\n^other/\n"),
+            ("invalid second line", "^other/\n(\n"),
+            ("invalid line with no final newline", "^other/\n["),
+            ("leading dash", "-x\n"),
+            ("leading dash on a later line", "^other/\n-e\n"),
+            ("leading double dash", "--help\n"),
+            ("dash after leading blanks", "  -x\n"),
+            ("dash after a leading tab", "\t-v\n"),
+            ("leading dash behind a byte-order mark", "\ufeff-v\n"),
+            ("leading dash after a carriage return", "^other/\r-v\r")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in: {label} -> skip=false (fail-closed)",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
+    rc, skip, _ = run_reviewable(rv, "README.md",
+                                 opt_in_content="  # note\n\n^other/\n")
+    check("opt-in: valid non-matching patterns -> skip=true",
+          rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+
+    # Editor artifacts must not change what a pattern matches.
+    for label, content in (
+            ("Windows line endings", "# c\r\n\r\n^README\\.md$\r\n"),
+            ("carriage returns only", "^other/\r^README\\.md$\r"),
+            ("byte-order mark", "\ufeff^README\\.md$\n"),
+            ("byte-order mark and Windows line endings", "\ufeff^README\\.md$\r\n")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in: {label} still matches -> skip=false",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
+    for label, content in (
+            ("comments only with Windows line endings", "# c\r\n\r\n"),
+            ("non-matching with a byte-order mark", "\ufeff# c\r\n^other/\r\n")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in: {label} -> skip=true",
+              rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+    for label, encoded in (("little-endian", "//5eAA=="), ("big-endian", "/v8AXg==")):
+        rc, skip, _ = run_reviewable(
+            rv, "README.md",
+            opt_in_reply=f"printf 'file\\nbase64\\n{encoded}\\n'")
+        check(f"opt-in: UTF-16 {label} file -> skip=false (fail-closed)",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
+
+    # A pattern file that cannot be read must review; only a clean 404 skips.
+    def fail(message):
+        return f"echo '{message}' >&2; exit 1"
+
+    for label, reply in (
+            ("network error", fail("error connecting to api.github.com")),
+            ("server error", fail("gh: Server Error (HTTP 502)")),
+            ("rate limit", fail("gh: API rate limit exceeded (HTTP 403)")),
+            ("oversized refusal", fail("gh: This API returns blobs up to 100 MB (HTTP 403)")),
+            ("unknown ref", fail("gh: No commit found for the ref x (HTTP 404)")),
+            ("silent failure", "exit 1"),
+            ("directory", fail("expected an object but got: array")),
+            ("symlink", "printf 'symlink\\nnull\\nnull\\n'"),
+            ("content withheld for size", "printf 'file\\nnone\\n\\n'"),
+            ("undecodable content", "printf 'file\\nbase64\\n!!!\\n'"),
+            ("empty reply", "exit 0")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_reply=reply)
+        check(f"opt-in fetch: {label} -> skip=false (fail-closed)",
+              rc == 0 and skip == "false", f"rc={rc} skip={skip!r}")
+    for label, content in (("clean not-found", None), ("empty file", "")):
+        rc, skip, _ = run_reviewable(rv, "README.md", opt_in_content=content)
+        check(f"opt-in fetch: {label} -> skip=true (unchanged)",
+              rc == 0 and skip == "true", f"rc={rc} skip={skip!r}")
+
+    # Retries: transient failures only, three attempts, then review.
+    empty_ok = "printf 'file\\nbase64\\n\\n'; exit 0"
+    for label, failure, recovers_on, want_calls, want_skip in (
+            ("server error then success", "gh: HTTP 502", 3, 3, "true"),
+            ("too many requests then success", "gh: x (HTTP 429)", 2, 2, "true"),
+            ("network error then success",
+             "error connecting to api.github.com", 2, 2, "true"),
+            ("persistent server error", "gh: Server Error (HTTP 503)", 9, 3, "false"),
+            ("clean not-found", "gh: Not Found (HTTP 404)", 9, 1, "true"),
+            ("forbidden", "gh: Forbidden (HTTP 403)", 9, 1, "false")):
+        with tempfile.TemporaryDirectory() as d:
+            calls = os.path.join(d, "calls")
+            sleeps = []
+            rc, skip, _ = run_reviewable(
+                rv, "README.md", sleeps=sleeps,
+                opt_in_reply=(f"echo x >> '{calls}'; "
+                              f"[ $(wc -l < '{calls}') -ge {recovers_on} ] && {{ {empty_ok}; }}; "
+                              f"echo '{failure}' >&2; exit 1"))
+            with open(calls) as fh:
+                made = len(fh.readlines())
+        check(f"opt-in retry: {label} -> {want_calls} call(s), skip={want_skip}",
+              rc == 0 and skip == want_skip and made == want_calls
+              and sleeps == ["1", "3"][:want_calls - 1],
+              f"rc={rc} skip={skip!r} calls={made} sleeps={sleeps}")
+    sleeps = []
+    rc, skip, _ = run_reviewable(rv, "README.md", sleeps=sleeps,
+                                 opt_in_reply="exit 124")
+    check("opt-in retry: attempts that time out -> retried, then skip=false",
+          rc == 0 and skip == "false" and sleeps == ["1", "3"],
+          f"rc={rc} skip={skip!r} sleeps={sleeps}")
+
+    # Differential: whatever the previous version reviewed is still reviewed.
+    named = (
+        ("first pattern behind a byte-order mark", "\ufeff#|README\n", "README.md"),
+        ("carriage return inside a pattern", "^other/\r#|README\n", "README.md"),
+        ("back-reference numbered across lines",
+         "(zz)\n()(d)ocs/x\\2y\n", "docs/xy.md"),
+    )
+    got = run_differential(rv, [(p, f) for _, p, f in named])
+    for (label, _, _), (before, skipped) in zip(named, got):
+        check(f"differential: {label} -> reviewed before and still reviewed",
+              before and not skipped, f"baseline={before} skipped={skipped}")
+    corpus = differential_corpus()
+    got = run_differential(rv, corpus)
+    lost = [corpus[i] for i, (before, skipped) in enumerate(got) if before and skipped]
+    check(f"differential: {len(corpus)} cases, seed {DIFFERENTIAL_SEED}: no input "
+          "reviewed before is skipped now", not lost,
+          f"{len(lost)} lost, first {lost[:1]!r}")
+    seen = sum(before for before, _ in got), sum(skipped for _, skipped in got)
+    check("differential: the corpus exercises both outcomes",
+          min(seen) >= 200, f"baseline reviews={seen[0]} current skips={seen[1]}")
+
+    # A fetch that ignores the first signal is still killed within the bound.
+    nap = shutil.which("sleep")
+    started = time.monotonic()
+    rc, skip, _ = run_reviewable(
+        rv, "README.md", opt_in_reply=f"trap '' TERM; exec '{nap}' 60")
+    took = time.monotonic() - started
+    check("opt-in retry: a fetch ignoring TERM is killed -> skip=false in bounded time",
+          rc == 0 and skip == "false" and took < 25,
+          f"rc={rc} skip={skip!r} took={took:.1f}s")
+
     RV_COND = "steps.reviewable.outputs.skip != 'true'"
     rv_blk = strip_comments(step_block(src, REVIEWABLE_STEP))
     check("the reviewability classifier has NO job/step `if:` of its own (it must "
