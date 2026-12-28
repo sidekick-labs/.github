@@ -162,6 +162,10 @@ runs:
       run: |
         set -uo pipefail
 
+        # Feed `grep -q` from a here-string, never a pipe: it exits on the first
+        # match, and under pipefail the writer's SIGPIPE on a long file list
+        # turns that match into "no match".
+
         # `skip` is written EXACTLY ONCE, by review_it() or at the end.
         review_it() {
           echo "reviewable: $1"
@@ -179,12 +183,12 @@ runs:
         fi
 
         # The workflow IS the gate. Never skippable, by any classifier.
-        if printf '%s\n' "$files" | grep -qE '^\.github/'; then
+        if grep -qE '^\.github/' <<< "$files"; then
           review_it "touches .github/ (the gate itself)"
         fi
 
         # paths-ignore semantics: ANY file outside the list makes this reviewable.
-        if printf '%s\n' "$files" | grep -qvE "$NOT_REVIEWABLE"; then
+        if grep -qvE "$NOT_REVIEWABLE" <<< "$files"; then
           review_it "at least one changed file carries reviewable content"
         fi
 
@@ -200,7 +204,7 @@ runs:
           opt_in_patterns=$(printf '%s\n' "$opt_in" \
             | grep -v '^\s*#' | grep -v '^\s*$' \
             | tr '\n' '|' | sed 's/|$//' || true)
-          if [ -n "$opt_in_patterns" ] && printf '%s\n' "$files" | grep -qE "$opt_in_patterns"; then
+          if [ -n "$opt_in_patterns" ] && grep -qE "$opt_in_patterns" <<< "$files"; then
             review_it "matches caller-defined reviewable path (.github/claude-review-paths on ${BASE_REF})"
           fi
         fi
@@ -379,13 +383,13 @@ runs:
         fi
 
         # The workflow IS the gate — never let a mechanical prefix bypass review of it.
-        if printf '%s\n' "$files" | grep -qE '^\.github/'; then
+        if grep -qE '^\.github/' <<< "$files"; then
           review_it "touches .github/ (the gate itself)"
         fi
 
         # `sync/` carries one specific guarantee: sync-shared-tools can only copy files
         # under tools/, so anything else on a sync branch is unexplained by that gate.
-        if [ "$prefix" = "sync/" ] && printf '%s\n' "$files" | grep -qvE '^tools/'; then
+        if [ "$prefix" = "sync/" ] && grep -qvE '^tools/' <<< "$files"; then
           printf '%s\n' "$files" | grep -vE '^tools/' | sed 's/^/  unexpected: /'
           review_it "sync branch changes paths outside tools/"
         fi
@@ -401,7 +405,7 @@ runs:
         #   3. Files are only version catalog / lockfiles / docs.
         # A `chore/` PR touching real source is NOT mechanical and falls through to review.
         VERSION_ONLY_PATTERN='(^gradle/libs[^/]*\.toml$|^gradle/wrapper/|\.lock$|\.md$|^docs/|^CHANGELOG)'
-        if [ "$prefix" = "chore/" ] && printf '%s\n' "$files" | grep -qvE "$VERSION_ONLY_PATTERN"; then
+        if [ "$prefix" = "chore/" ] && grep -qvE "$VERSION_ONLY_PATTERN" <<< "$files"; then
           printf '%s\n' "$files" | grep -vE "$VERSION_ONLY_PATTERN" | sed 's/^/  non-version: /'
           review_it "chore/ branch changes non-version-catalog/non-doc paths"
         fi
@@ -446,8 +450,8 @@ runs:
         # warning, never a failed gate. The `::notice` is the fallback record.
         echo "::notice title=Claude review skipped (mechanical PR)::${HEAD_REF} by ${PR_AUTHOR} — a deterministic gate already provides the guarantee review would. This green check means NO REVIEW WAS NEEDED, not that a review passed."
         skip_marker="<!-- claude-review-skipped: mechanical sha=${HEAD_SHA:-unknown} -->"
-        if gh api --paginate "repos/${REPO}/issues/${PR}/comments" --jq '.[].body' 2>/dev/null \
-             | grep -qF "$skip_marker"; then
+        posted=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments" --jq '.[].body' 2>/dev/null) || posted=""
+        if grep -qF "$skip_marker" <<< "$posted"; then
           echo "skip notice already posted for ${HEAD_SHA:-unknown} — not repeating."
         else
           # Built line-by-line into a file rather than a heredoc: a heredoc body
